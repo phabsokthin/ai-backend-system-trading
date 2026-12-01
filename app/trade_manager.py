@@ -228,8 +228,9 @@ def process_trade_signal(
                         eval_df = candles_df
                         if eval_df is None:
                             try:
-                                from app.mt5_bridge import get_mt5_candles
-                                eval_df = get_mt5_candles("XAUUSD", timeframe or "5min", limit=50)
+                                from app.mt5_bridge import get_mt5_candles, is_mt5_enabled
+                                if is_mt5_enabled():
+                                    eval_df = get_mt5_candles("XAUUSD", timeframe or "5min", limit=50)
                             except Exception:
                                 eval_df = None
                         if eval_df is None:
@@ -571,13 +572,14 @@ def sync_active_position(
     if active_trade is None or active_trade.get("status") != "OPEN":
         return {"active": False, "trade_status": "FLAT", "position": None}
 
-    # 1. Fetch live price prioritizing real-time MT5 tick and LiveMarket WebSocket
+    # 1. Fetch live price prioritizing real-time MT5 tick (if enabled) and LiveMarket WebSocket
     if current_price is None or current_price <= 0:
         try:
-            from app.mt5_bridge import get_mt5_live_tick
-            tick = get_mt5_live_tick("XAUUSD")
-            if tick and tick.get("price") and tick["price"] > 0:
-                current_price = float(tick["price"])
+            from app.mt5_bridge import get_mt5_live_tick, is_mt5_enabled
+            if is_mt5_enabled():
+                tick = get_mt5_live_tick("XAUUSD")
+                if tick and tick.get("price") and tick["price"] > 0:
+                    current_price = float(tick["price"])
         except Exception:
             pass
 
@@ -601,11 +603,12 @@ def sync_active_position(
     if current_price is None or current_price <= 0:
         current_price = float(active_trade.get("entry_price", 0))
 
-    # 2. Fetch candles for historical candle audit (prioritizing MT5)
+    # 2. Fetch candles for historical candle audit (prioritizing Twelve Data when MT5 is disabled)
     if candles_df is None:
         try:
-            from app.mt5_bridge import get_mt5_candles
-            candles_df = get_mt5_candles("XAUUSD", "5min", limit=50)
+            from app.mt5_bridge import get_mt5_candles, is_mt5_enabled
+            if is_mt5_enabled():
+                candles_df = get_mt5_candles("XAUUSD", "5min", limit=50)
         except Exception:
             candles_df = None
 

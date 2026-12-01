@@ -40,6 +40,7 @@ from app.mt5_bridge import (
     close_position,
     get_mt5_live_tick,
     get_mt5_candles,
+    is_mt5_enabled,
 )
 
 load_dotenv()
@@ -147,30 +148,49 @@ _last_streamed_ask: Optional[float] = None
 
 @app.get("/api/live-price")
 def get_live_price():
-    """Fast real-time price snapshot from MT5 terminal."""
+    """Fast real-time price snapshot from Twelve Data or MT5 if enabled."""
     global _last_streamed_price, _last_streamed_bid, _last_streamed_ask
-    mt5_tick = get_mt5_live_tick("XAUUSD")
-    if mt5_tick is not None and mt5_tick.get("price"):
-        _last_streamed_price = mt5_tick["price"]
-        _last_streamed_bid = mt5_tick["bid"]
-        _last_streamed_ask = mt5_tick["ask"]
+    if is_mt5_enabled():
+        mt5_tick = get_mt5_live_tick("XAUUSD")
+        if mt5_tick is not None and mt5_tick.get("price"):
+            _last_streamed_price = mt5_tick["price"]
+            _last_streamed_bid = mt5_tick["bid"]
+            _last_streamed_ask = mt5_tick["ask"]
+            return {
+                "success": True,
+                "symbol": "XAU/USD",
+                "price": mt5_tick["price"],
+                "bid": mt5_tick["bid"],
+                "ask": mt5_tick["ask"],
+                "status": "connected",
+                "source": "MetaTrader 5",
+                "last_tick_at": datetime.now(timezone.utc).isoformat(),
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            }
+
+    # Primary / Fallback: Twelve Data live market price
+    if market.current_price is not None:
+        _last_streamed_price = market.current_price
         return {
             "success": True,
             "symbol": "XAU/USD",
-            "price": mt5_tick["price"],
-            "bid": mt5_tick["bid"],
-            "ask": mt5_tick["ask"],
-            "status": "connected",
-            "source": "MetaTrader 5",
+            "price": market.current_price,
+            "bid": _last_streamed_bid or market.current_price,
+            "ask": _last_streamed_ask or market.current_price,
+            "status": market.connection_status,
+            "source": "Twelve Data",
             "last_tick_at": datetime.now(timezone.utc).isoformat(),
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         }
 
-    # If live tick is momentarily empty, use last streamed price or last MT5 candle close
+    # If live tick is momentarily empty, use last streamed price or candle close
     current_price = _last_streamed_price
     if current_price is None:
         try:
-            raw = get_mt5_candles("XAUUSD", "5min", 5)
+            if is_mt5_enabled():
+                raw = get_mt5_candles("XAUUSD", "5min", 5)
+            else:
+                raw = get_gold_candles(interval="5min", outputsize=5)
             if raw is not None and not raw.empty:
                 current_price = float(raw.iloc[-1]["close"])
                 _last_streamed_price = current_price
@@ -179,9 +199,6 @@ def get_live_price():
         except Exception:
             pass
 
-    if current_price is None and market.current_price is not None:
-        current_price = market.current_price
-
     return {
         "success": True,
         "symbol": "XAU/USD",
@@ -189,7 +206,7 @@ def get_live_price():
         "bid": _last_streamed_bid or current_price,
         "ask": _last_streamed_ask or current_price,
         "status": "connected" if current_price is not None else "connecting",
-        "source": "MetaTrader 5",
+        "source": "Twelve Data" if not is_mt5_enabled() else ("MetaTrader 5" if _last_streamed_price is not None else "Connecting"),
         "last_tick_at": datetime.now(timezone.utc).isoformat(),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
@@ -199,14 +216,17 @@ def get_live_price():
 async def websocket_live_market(websocket: WebSocket):
     """
     Real-Time WebSocket Feed for Next.js:
-    Streams live XAU/USD price ticks directly to the frontend chart from MT5.
+    Streams live XAU/USD price ticks directly to the frontend chart from Twelve Data (or MT5 if enabled).
     Guarantees continuous valid price updates without null gaps.
     """
     global _last_streamed_price, _last_streamed_bid, _last_streamed_ask
     await websocket.accept()
     try:
         while True:
-            mt5_tick = get_mt5_live_tick("XAUUSD")
+            mt5_tick = None
+            if is_mt5_enabled():
+                mt5_tick = await asyncio.to_thread(get_mt5_live_tick, "XAUUSD")
+
             if mt5_tick is not None and mt5_tick.get("price"):
                 current_price = mt5_tick["price"]
                 bid = mt5_tick["bid"]
@@ -217,13 +237,6 @@ async def websocket_live_market(websocket: WebSocket):
                 _last_streamed_price = current_price
                 _last_streamed_bid = bid
                 _last_streamed_ask = ask
-            elif _last_streamed_price is not None:
-                current_price = _last_streamed_price
-                bid = _last_streamed_bid or current_price
-                ask = _last_streamed_ask or current_price
-                status = "connected"
-                source = "MetaTrader 5"
-                tick_timestamp = time.time()
             elif market.current_price is not None:
                 current_price = market.current_price
                 bid = current_price
@@ -232,16 +245,26 @@ async def websocket_live_market(websocket: WebSocket):
                 source = "Twelve Data"
                 tick_timestamp = market.last_tick_at or time.time()
                 _last_streamed_price = current_price
+            elif _last_streamed_price is not None:
+                current_price = _last_streamed_price
+                bid = _last_streamed_bid or current_price
+                ask = _last_streamed_ask or current_price
+                status = "connected"
+                source = "Twelve Data" if not is_mt5_enabled() else "MetaTrader 5"
+                tick_timestamp = time.time()
             else:
                 # Initial startup attempt to get candle close price as baseline
                 try:
-                    raw = get_mt5_candles("XAUUSD", "5min", 5)
+                    if is_mt5_enabled():
+                        raw = await asyncio.to_thread(get_mt5_candles, "XAUUSD", "5min", 5)
+                    else:
+                        raw = await asyncio.to_thread(get_gold_candles, "5min", 5)
                     if raw is not None and not raw.empty:
                         current_price = float(raw.iloc[-1]["close"])
                         bid = current_price
                         ask = current_price
                         status = "connected"
-                        source = "MetaTrader 5"
+                        source = "Twelve Data" if not is_mt5_enabled() else "MetaTrader 5"
                         tick_timestamp = time.time()
                         _last_streamed_price = current_price
                         _last_streamed_bid = bid
@@ -284,30 +307,31 @@ def get_candles_for_nextjs(
     Uses MT5 terminal candles if connected so the chart price matches MT5 execution 100%.
     Falls back to LiveGoldMarket WebSocket and Twelve Data.
     """
-    # 1. Try real-time candles from connected MT5 terminal first
-    try:
-        mt5_df = get_mt5_candles(symbol=symbol, interval=interval, limit=limit)
-        if mt5_df is not None and len(mt5_df) > 0:
-            if include_indicators:
-                candles_data = format_candles_for_frontend(mt5_df, limit=limit)
-            else:
-                recent = mt5_df.tail(limit).copy()
-                recent["datetime"] = recent["datetime"].astype(str)
-                candles_data = recent.to_dict(orient="records")
+    # 1. Try real-time candles from connected MT5 terminal first (if MT5 enabled)
+    if is_mt5_enabled():
+        try:
+            mt5_df = get_mt5_candles(symbol=symbol, interval=interval, limit=limit)
+            if mt5_df is not None and len(mt5_df) > 0:
+                if include_indicators:
+                    candles_data = format_candles_for_frontend(mt5_df, limit=limit)
+                else:
+                    recent = mt5_df.tail(limit).copy()
+                    recent["datetime"] = recent["datetime"].astype(str)
+                    candles_data = recent.to_dict(orient="records")
 
-            current_price = float(mt5_df.iloc[-1]["close"]) if len(mt5_df) > 0 else None
-            return {
-                "success": True,
-                "symbol": symbol,
-                "interval": interval,
-                "count": len(candles_data),
-                "current_price": current_price,
-                "connection_status": "connected",
-                "source": "MetaTrader 5",
-                "candles": candles_data,
-            }
-    except Exception:
-        pass
+                current_price = float(mt5_df.iloc[-1]["close"]) if len(mt5_df) > 0 else None
+                return {
+                    "success": True,
+                    "symbol": symbol,
+                    "interval": interval,
+                    "count": len(candles_data),
+                    "current_price": current_price,
+                    "connection_status": "connected",
+                    "source": "MetaTrader 5",
+                    "candles": candles_data,
+                }
+        except Exception:
+            pass
 
     try:
         # Prefer live real-time market with in-memory WebSocket ticks

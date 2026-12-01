@@ -62,8 +62,8 @@ def scheduled_analysis():
         # Fetch 5min entry candles and 1h macro candles
         entry_candles = None
         try:
-            from app.mt5_bridge import get_mt5_candles, ensure_connected
-            if ensure_connected():
+            from app.mt5_bridge import get_mt5_candles, ensure_connected, is_mt5_enabled
+            if is_mt5_enabled() and ensure_connected():
                 entry_candles = get_mt5_candles("XAUUSD", "5min", limit=100)
         except Exception as e:
             logger.warning("MT5 entry candle fetch failed: %s", e)
@@ -79,8 +79,8 @@ def scheduled_analysis():
 
         htf_candles = None
         try:
-            from app.mt5_bridge import get_mt5_candles, ensure_connected
-            if ensure_connected():
+            from app.mt5_bridge import get_mt5_candles, ensure_connected, is_mt5_enabled
+            if is_mt5_enabled() and ensure_connected():
                 htf_candles = get_mt5_candles("XAUUSD", "1h", limit=100)
         except Exception as e:
             logger.warning("MT5 HTF candle fetch failed: %s", e)

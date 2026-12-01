@@ -18,6 +18,8 @@ except ImportError:
 _lock = threading.Lock()
 _connected = False
 _terminal_path = r"C:\Program Files\MetaTrader 5\terminal64.exe"
+_last_connect_attempt: float = 0.0
+_CONNECT_COOLDOWN_SECONDS: float = 30.0
 
 TIMEFRAME_MT5_MAP = {
     "1min": 1,
@@ -60,16 +62,33 @@ def _get_wine_terminal_path() -> str:
     return _cached_terminal_path
 
 
+def is_mt5_enabled() -> bool:
+    """Return True if MT5 integration is enabled via environment variable MT5_ENABLED."""
+    val = os.getenv("MT5_ENABLED", "false").strip().lower()
+    return val in ("true", "1", "yes")
+
+
 def ensure_connected(force_reconnect: bool = False) -> bool:
-    """Ensure MT5 connection is active and synchronized (instant check)."""
-    global _connected
+    """Ensure MT5 connection is active and synchronized (fast-fail with cooldown)."""
+    if not is_mt5_enabled():
+        return False
+
+    global _connected, _last_connect_attempt
     if mt5 is None:
         logger.error("mt5_mac is not installed")
+        return False
+
+    now = time.time()
+    # Fast-fail if not connected and last attempt failed within cooldown period
+    if not force_reconnect and not _connected and (now - _last_connect_attempt) < _CONNECT_COOLDOWN_SECONDS:
         return False
 
     with _lock:
         if _connected and not force_reconnect:
             return True
+
+        if not force_reconnect and not _connected and (time.time() - _last_connect_attempt) < _CONNECT_COOLDOWN_SECONDS:
+            return False
 
         if force_reconnect:
             try:
@@ -78,20 +97,34 @@ def ensure_connected(force_reconnect: bool = False) -> bool:
                 pass
             _connected = False
 
+        _last_connect_attempt = time.time()
         term_path = _get_wine_terminal_path()
-        ok = mt5.initialize(path=term_path)
-        if not ok:
-            ok = mt5.initialize()
+        try:
+            ok = mt5.initialize(path=term_path)
+        except Exception as e:
+            logger.warning("MT5 initialize exception: %s", e)
+            ok = False
+
         _connected = bool(ok)
         if _connected:
             logger.info("MT5 initialized successfully")
         else:
-            logger.error("Failed to initialize MT5")
+            logger.warning(
+                "MT5 terminal initialization failed (terminal may be offline or Wine IPC busy). "
+                "Next reconnect attempt in %ds.",
+                int(_CONNECT_COOLDOWN_SECONDS),
+            )
         return _connected
 
 
 def get_account_summary() -> Dict[str, Any]:
     """Return connected MT5 account details."""
+    if not is_mt5_enabled():
+        return {
+            "connected": False,
+            "status": "disabled",
+            "message": "MT5 is disabled in .env (running on Twelve Data only)",
+        }
     if not ensure_connected():
         return {
             "connected": False,
@@ -151,8 +184,10 @@ def get_mt5_live_tick(symbol: str = "XAUUSD") -> Optional[Dict[str, Any]]:
     Always maintains a continuous live tick stream without discarding prices.
     """
     global _last_known_tick
+    if not is_mt5_enabled():
+        return None
     if not ensure_connected():
-        return _last_known_tick
+        return None
 
     target_symbol = resolve_symbol(symbol)
     tick = mt5.symbol_info_tick(target_symbol)
@@ -193,6 +228,8 @@ def get_mt5_candles(symbol: str = "XAUUSD", interval: str = "5min", limit: int =
     Fetch real-time historical candlesticks directly from MT5 terminal.
     Always returns valid candle records without artificial timeout discards during rollovers or quiet hours.
     """
+    if not is_mt5_enabled():
+        return None
     if not ensure_connected():
         return None
     target_symbol = resolve_symbol(symbol)
@@ -227,6 +264,11 @@ def send_order(
     comment: str = "Web Order",
 ) -> Dict[str, Any]:
     """Execute a market BUY or SELL order in MetaTrader 5 with chart price verification."""
+    if not is_mt5_enabled():
+        return {
+            "success": False,
+            "error": "MT5 is disabled in .env (running on Twelve Data only).",
+        }
     if not ensure_connected():
         return {
             "success": False,
@@ -362,7 +404,7 @@ def send_order(
 
 def get_open_positions(symbol: str = "") -> list[Dict[str, Any]]:
     """Return currently open positions from MT5."""
-    if not ensure_connected():
+    if not is_mt5_enabled() or not ensure_connected():
         return []
 
     target_symbol = resolve_symbol(symbol) if symbol else ""
@@ -394,6 +436,11 @@ def close_position(
     side: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Close an open position by ticket, side (BUY/SELL), or close all open positions for symbol."""
+    if not is_mt5_enabled():
+        return {
+            "success": False,
+            "error": "MT5 is disabled in .env (running on Twelve Data only)",
+        }
     if not ensure_connected():
         return {
             "success": False,
