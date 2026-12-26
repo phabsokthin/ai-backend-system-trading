@@ -7,7 +7,11 @@ from typing import Optional, Dict, Any
 from app.market_data import get_gold_candles
 from app.indicators import generate_multi_timeframe_signal
 from app.news_filter import check_news_filter
-from app.risk import calculate_risk_levels
+from app.risk import calculate_risk_levels, resolve_risk_params
+from app.ai_commentary import get_ai_commentary
+from app.signal_validator import validate_signal
+from app.telegram_alert import send_telegram_alert
+from app.market_hours import is_market_closed
 from app.trade_manager import process_trade_signal, load_active_trade
 
 LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
@@ -47,56 +51,53 @@ def get_latest_analysis() -> Optional[Dict[str, Any]]:
     return None
 
 
+def _fetch_tf_candles(interval: str, limit: int = 100):
+    """Fetch candles for a timeframe from MT5 (when enabled) with Twelve Data fallback."""
+    candles = None
+    try:
+        from app.mt5_bridge import get_mt5_candles, ensure_connected, is_mt5_enabled
+        if is_mt5_enabled() and ensure_connected():
+            candles = get_mt5_candles("XAUUSD", interval, limit=limit)
+    except Exception as e:
+        logger.warning("MT5 %s candle fetch failed: %s", interval, e)
+
+    if candles is None or len(candles) == 0:
+        try:
+            candles = get_gold_candles(interval=interval, outputsize=limit)
+        except Exception as e:
+            logger.warning("Twelve Data %s candle fetch failed: %s", interval, e)
+
+    return candles
+
+
 def scheduled_analysis():
     """
-    Fetch multi-timeframe gold candles (1H analysis + 5min entry),
-    evaluate Support & Resistance, enforce confirmed SL/TP,
+    Fetch 4-timeframe gold candles (4H + 1H macro, 15min + 5min entry),
+    evaluate Support & Resistance, enforce 5-10 SL risk & 1.5R TP,
     prevent duplicate entries, manage active trades, and log analysis.
     """
     global LATEST_ANALYSIS
     started_at = datetime.now(timezone.utc).isoformat()
 
     try:
-        logger.info("Starting scheduled XAU/USD multi-timeframe analysis")
+        logger.info("Starting scheduled XAU/USD 4H/1H + 15m/5m multi-timeframe analysis")
 
-        # Fetch 5min entry candles and 1h macro candles
-        entry_candles = None
-        try:
-            from app.mt5_bridge import get_mt5_candles, ensure_connected, is_mt5_enabled
-            if is_mt5_enabled() and ensure_connected():
-                entry_candles = get_mt5_candles("XAUUSD", "5min", limit=100)
-        except Exception as e:
-            logger.warning("MT5 entry candle fetch failed: %s", e)
-
-        if entry_candles is None or len(entry_candles) == 0:
-            try:
-                entry_candles = get_gold_candles(interval="5min", outputsize=100)
-            except Exception as e:
-                logger.warning("Twelve Data entry candle fetch failed: %s", e)
-
+        entry_candles = _fetch_tf_candles("5min", limit=100)
         if entry_candles is None or len(entry_candles) == 0:
             raise RuntimeError("Could not fetch entry candles from MT5 or Twelve Data")
 
-        htf_candles = None
-        try:
-            from app.mt5_bridge import get_mt5_candles, ensure_connected, is_mt5_enabled
-            if is_mt5_enabled() and ensure_connected():
-                htf_candles = get_mt5_candles("XAUUSD", "1h", limit=100)
-        except Exception as e:
-            logger.warning("MT5 HTF candle fetch failed: %s", e)
+        m15_candles = _fetch_tf_candles("15min", limit=100)
+        htf_candles = _fetch_tf_candles("1h", limit=100)
+        h4_candles = _fetch_tf_candles("4h", limit=100)
 
-        if htf_candles is None or len(htf_candles) == 0:
-            try:
-                htf_candles = get_gold_candles(interval="1h", outputsize=100)
-            except Exception as e:
-                logger.warning("Could not fetch 1h HTF candles: %s", e)
-
-        # Technical multi-timeframe signal & Support/Resistance
+        # Technical 4-timeframe signal & Support/Resistance
         technical = generate_multi_timeframe_signal(
             entry_df=entry_candles,
             htf_df=htf_candles,
             entry_tf="5min",
             htf_tf="1h",
+            m15_df=m15_candles,
+            h4_df=h4_candles,
         )
 
         news = check_news_filter()
@@ -117,12 +118,20 @@ def scheduled_analysis():
             signal = "WAIT"
             reason = f"Execution suspended by news filter: {news.get('reason')}"
 
-        # Calculate risk levels (SL, TP1, TP2, TP3)
+        # Ollama Local AI interpretation (qwen3.5:4b) — also suggests safe dynamic risk config
+        ai_analysis = get_ai_commentary(technical, news_analysis)
+        risk_params = resolve_risk_params(ai_analysis)
+
+        # Calculate risk levels (SL, TP1, TP2, TP3) using AI-calibrated params (or .env fallback)
         risk_levels = calculate_risk_levels(
             signal=raw_signal if raw_signal in ("BUY", "SELL") else None,
             price=price,
             atr=atr,
+            risk_reward=risk_params["risk_reward"],
+            atr_multiplier=risk_params["atr_multiplier"],
             support_resistance=sr_levels,
+            min_sl_risk=risk_params["min_sl_risk"],
+            max_sl_risk=risk_params["max_sl_risk"],
         )
 
         # Extract potential setup SL and TP
@@ -189,7 +198,7 @@ def scheduled_analysis():
                     "tp1": effective_tp1,
                     "tp2": effective_tp2,
                     "tp3": effective_tp3,
-                    "risk_reward_ratio": risk_levels.get("risk_reward_ratio", 2.0) if risk_levels else 2.0,
+                    "risk_reward_ratio": risk_levels.get("risk_reward_ratio", 1.5) if risk_levels else 1.5,
                     "confidence": base_setup.get("confidence", "MEDIUM"),
                     "reasons": base_setup.get("reasons", [reason]),
                 }
@@ -198,12 +207,35 @@ def scheduled_analysis():
 
         current_candle_time = str(entry_candles.iloc[-1]["datetime"]) if "datetime" in entry_candles.columns else started_at
 
+        tf_analysis = technical.get("timeframe_analysis", {})
+        h4_info = tf_analysis.get("4h") or {}
+        m15_info = tf_analysis.get("15min") or {}
+
+        # Signal Validation (confidence calibration, SL/TP & risk checks)
+        base_confidence = (technical.get("setup") or {}).get("confidence", "LOW")
+        validation = validate_signal(
+            raw_signal=raw_signal,
+            final_signal=signal,
+            price=price,
+            risk_levels=risk_levels,
+            news_filter=news,
+            ai_analysis=ai_analysis,
+            technical_indicators=technical.get("technical_indicators"),
+            market_closed=is_market_closed(),
+            duplicate_prevented=bool(trade_exec.get("duplicate_prevented")),
+            base_confidence=base_confidence,
+        )
+        if setup is not None:
+            setup["confidence"] = validation["confidence_label"]
+            setup["confidence_score"] = validation["confidence_score"]
+
         result = {
             "timestamp_utc": started_at,
             "candle_time": current_candle_time,
             "symbol": "XAU/USD",
+            "version": "2.2.0",
             "entry_timeframe": "5min",
-            "analysis_timeframe": "1h",
+            "analysis_timeframe": "4h / 1h",
             "signal": signal,
             "action": trade_exec.get("action"),
             "is_new_entry": trade_exec.get("is_new_entry"),
@@ -221,16 +253,31 @@ def scheduled_analysis():
             "active_position": trade_exec.get("active_position"),
             "setup": setup,
             "support_resistance": sr_levels,
+            "technical_indicators": technical.get("technical_indicators"),
             "multi_timeframe": {
+                "h4_trend": h4_info.get("trend"),
+                "h4_rsi": h4_info.get("rsi14"),
                 "htf_trend": technical.get("higher_timeframe_analysis", {}).get("trend"),
                 "htf_rsi": technical.get("higher_timeframe_analysis", {}).get("rsi14"),
+                "m15_trend": m15_info.get("trend"),
+                "m15_rsi": m15_info.get("rsi14"),
                 "entry_signal": raw_signal,
             },
+            "risk_levels": risk_levels,
+            "risk_config": risk_params,
+            "ai_analysis": ai_analysis,
+            "signal_validation": validation,
             "news_filter": news,
             "news_analysis": news_analysis,
             "trading_mode": "analysis_only",
             "real_orders_enabled": False,
         }
+
+        if trade_exec.get("is_new_entry") and validation.get("approved"):
+            try:
+                send_telegram_alert(result)
+            except Exception as tg_err:
+                logger.debug("Telegram alert skipped: %s", tg_err)
 
         global _LAST_RECORDED_CANDLE_TIME, _LAST_RECORDED_PRICE, _LAST_RECORDED_ACTION, _LAST_RECORDED_SIGNAL
 
@@ -274,7 +321,7 @@ def scheduled_analysis():
             logger.info("Analysis duplicate of candle %s; updated latest state without duplicate row.", current_candle_time)
 
         logger.info(
-            "Analysis complete: action=%s signal=%s is_new_entry=%s price=%s TP=%s SL=%s duplicate_prevented=%s msg=%s",
+            "Analysis complete: action=%s signal=%s is_new_entry=%s price=%s TP=%s SL=%s duplicate_prevented=%s | AI=%s(%s,%s%%) | validation=%s(%s%%) | msg=%s",
             trade_exec.get("action"),
             signal,
             trade_exec.get("is_new_entry"),
@@ -282,6 +329,11 @@ def scheduled_analysis():
             effective_tp,
             effective_sl,
             trade_exec.get("duplicate_prevented"),
+            ai_analysis.get("status"),
+            ai_analysis.get("ai_bias"),
+            ai_analysis.get("ai_confidence"),
+            validation.get("confidence_label"),
+            validation.get("confidence_score"),
             trade_exec.get("message"),
         )
 

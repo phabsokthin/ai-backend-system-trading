@@ -86,8 +86,15 @@ def archive_closed_trade(trade: Dict[str, Any]) -> None:
         logger.debug("Failed archiving trade to MongoDB: %s", db_exc)
 
 
-def validate_sl_tp(direction: str, entry_price: float, sl: Optional[float], tp: Optional[float]) -> tuple[bool, str]:
-    """Strictly verify that Stop Loss and Take Profit are present and logically sound."""
+def validate_sl_tp(
+    direction: str,
+    entry_price: float,
+    sl: Optional[float],
+    tp: Optional[float],
+    min_sl_risk: Optional[float] = None,
+    max_sl_risk: Optional[float] = None,
+) -> tuple[bool, str]:
+    """Strictly verify that Stop Loss and Take Profit are present, logically sound, and within allowed risk bounds."""
     if sl is None or tp is None:
         return False, "Entry blocked: Stop Loss (SL) and Take Profit (TP) must not be hidden or empty."
 
@@ -115,6 +122,16 @@ def validate_sl_tp(direction: str, entry_price: float, sl: Optional[float], tp: 
 
     else:
         return False, f"Unknown trade direction: {direction}"
+
+    from app.risk import get_sl_risk_bounds
+
+    min_risk, max_risk = get_sl_risk_bounds(min_sl_risk, max_sl_risk)
+    sl_risk = round(abs(entry_val - sl_val), 3)
+    if sl_risk < min_risk or sl_risk > max_risk:
+        return (
+            False,
+            f"Entry blocked: Stop Loss risk ({sl_risk:.3f}) must be between {min_risk:.1f} and {max_risk:.1f}.",
+        )
 
     return True, "SL and TP validated successfully."
 
@@ -431,13 +448,13 @@ def process_trade_signal(
 
         if not is_consistent:
             if direction == "BUY":
-                tp1 = round(entry_price + (actual_risk * 1.5), 3)
-                tp2 = round(trade_tp, 3) if trade_tp > tp1 else round(entry_price + (actual_risk * 2.0), 3)
-                tp3 = round(max(entry_price + (actual_risk * 3.0), tp2 + (actual_risk * 0.5)), 3)
+                tp1 = round(entry_price + (actual_risk * 1.0), 3)
+                tp2 = round(trade_tp, 3) if trade_tp > tp1 else round(entry_price + (actual_risk * 1.5), 3)
+                tp3 = round(max(entry_price + (actual_risk * 2.5), tp2 + (actual_risk * 0.5)), 3)
             else:
-                tp1 = round(entry_price - (actual_risk * 1.5), 3)
-                tp2 = round(trade_tp, 3) if trade_tp < tp1 else round(entry_price - (actual_risk * 2.0), 3)
-                tp3 = round(min(entry_price - (actual_risk * 3.0), tp2 - (actual_risk * 0.5)), 3)
+                tp1 = round(entry_price - (actual_risk * 1.0), 3)
+                tp2 = round(trade_tp, 3) if trade_tp < tp1 else round(entry_price - (actual_risk * 1.5), 3)
+                tp3 = round(min(entry_price - (actual_risk * 2.5), tp2 - (actual_risk * 0.5)), 3)
 
             active_trade["tp1"] = tp1
             active_trade["tp2"] = tp2

@@ -38,7 +38,7 @@ def get_gold_candles(interval: str = "5min", outputsize: int = 100, use_cache: b
     now = time.time()
 
     # Determine TTL: shorter for lower timeframe, longer for higher timeframe
-    ttl_seconds = 45 if api_interval in ("5min", "15min") else 120
+    ttl_seconds = 45 if api_interval in ("5min", "15min") else (180 if api_interval in ("4h", "1day") else 120)
 
     MAX_FALLBACK_STALENESS = 900  # 15 minutes max fallback to prevent day-old candles
 

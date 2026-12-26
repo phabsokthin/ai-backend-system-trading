@@ -8,7 +8,7 @@ logger = logging.getLogger("news-analyzer")
 # Major indicators and their economic mechanism relative to Gold (XAU/USD)
 INDICATOR_RULES = [
     {
-        "keywords": ["cpi", "consumer price index", "inflation", "ppi", "pce", "core pce"],
+        "keywords": ["cpi", "core cpi", "consumer price index", "inflation", "ppi", "core ppi", "pce", "core pce", "import price", "export price", "employment cost index", "unit labor cost"],
         "category": "INFLATION",
         "description": "Inflation Measure",
         # For inflation:
@@ -19,7 +19,7 @@ INDICATOR_RULES = [
         "weight": 1.0,
     },
     {
-        "keywords": ["non-farm", "nfp", "employment change", "adp", "payrolls", "average hourly earnings"],
+        "keywords": ["non-farm", "nfp", "employment change", "adp", "payrolls", "average hourly earnings", "jolts", "job openings", "private payroll"],
         "category": "LABOR_STRENGTH",
         "description": "Labor Market Strength",
         # Stronger jobs -> Stronger US economy -> Higher yields -> BEARISH for Gold
@@ -29,7 +29,7 @@ INDICATOR_RULES = [
         "weight": 1.0,
     },
     {
-        "keywords": ["unemployment rate", "jobless claims", "initial claims", "continuing claims"],
+        "keywords": ["unemployment rate", "jobless claims", "initial claims", "continuing claims", "challenger job cuts", "layoffs"],
         "category": "LABOR_SLACK",
         "description": "Labor Market Slack (Inverse)",
         # Higher unemployment / claims -> Economic weakness -> BULLISH for Gold
@@ -39,7 +39,13 @@ INDICATOR_RULES = [
         "weight": 0.9,
     },
     {
-        "keywords": ["gdp", "gross domestic product", "retail sales", "ism manufacturing", "ism services", "pmi", "consumer confidence"],
+        "keywords": [
+            "gdp", "gross domestic product", "retail sales", "core retail sales",
+            "ism manufacturing", "ism services", "pmi", "consumer confidence",
+            "michigan", "consumer sentiment", "personal spending", "personal income",
+            "industrial production", "factory orders", "empire state", "philly fed",
+            "chicago pmi", "leading index", "beige book",
+        ],
         "category": "GROWTH",
         "description": "Economic Growth & Consumer Spending",
         # Stronger growth -> Resilient USD -> BEARISH for Gold
@@ -49,12 +55,70 @@ INDICATOR_RULES = [
         "weight": 0.8,
     },
     {
-        "keywords": ["interest rate", "fed funds", "federal funds", "cash rate", "rate decision", "fomc", "rba rate", "bank rate"],
+        "keywords": ["interest rate", "fed funds", "federal funds", "cash rate", "rate decision", "fomc", "rba rate", "bank rate", "ecb rate", "boe rate", "boj rate", "snb rate", "boc rate"],
         "category": "INTEREST_RATE",
         "description": "Central Bank Policy Rate",
         "higher_bias": "BEARISH",
         "lower_bias": "BULLISH",
         "weight": 1.0,
+    },
+    {
+        "keywords": ["powell", "fed chair", "fomc minutes", "fomc statement", "press conference", "monetary policy", "jackson hole", "dot plot", "fed speaker", "ecb president", "lagarde", "bailey", "ueda"],
+        "category": "CENTRAL_BANK_POLICY",
+        "description": "Central Bank Communication & Minutes",
+        # Hawkish tone -> Higher yields & USD -> BEARISH for Gold
+        # Dovish tone -> Rate cut expectations -> BULLISH for Gold
+        "higher_bias": "BEARISH",
+        "lower_bias": "BULLISH",
+        "weight": 0.95,
+    },
+    {
+        "keywords": ["10-year", "30-year", "2-year", "treasury", "bond auction", "real yield", "tips", "sovereign yield", "yield curve"],
+        "category": "BOND_YIELDS",
+        "description": "US Treasury & Real Yields",
+        # Higher yields -> Higher opportunity cost for holding Gold -> BEARISH for Gold
+        # Lower yields -> Lower opportunity cost -> BULLISH for Gold
+        "higher_bias": "BEARISH",
+        "lower_bias": "BULLISH",
+        "weight": 0.9,
+    },
+    {
+        "keywords": ["durable goods", "new home sales", "existing home sales", "housing starts", "building permits", "pending home sales", "case-shiller"],
+        "category": "HOUSING_DURABLES",
+        "description": "Housing & Durable Goods",
+        # Stronger housing/orders -> Resilient economy -> BEARISH for Gold
+        # Weaker housing/orders -> Slowdown fears -> BULLISH for Gold
+        "higher_bias": "BEARISH",
+        "lower_bias": "BULLISH",
+        "weight": 0.7,
+    },
+    {
+        "keywords": ["crude oil", "wti", "brent", "oil inventories", "eia", "opec", "natural gas"],
+        "category": "COMMODITIES_ENERGY",
+        "description": "Energy & Commodity Inflation Pressure",
+        # Higher oil prices -> Inflation hedge demand -> BULLISH for Gold
+        # Lower oil prices -> Disinflationary pressure -> BEARISH for Gold
+        "higher_bias": "BULLISH",
+        "lower_bias": "BEARISH",
+        "weight": 0.65,
+    },
+    {
+        "keywords": ["trade balance", "current account", "budget balance", "federal budget", "deficit", "tariff", "sanctions", "debt ceiling", "government shutdown"],
+        "category": "FISCAL_TRADE",
+        "description": "Fiscal Deficit, Trade & Tariffs",
+        # Rising deficits/tariffs/trade friction -> Safe-haven demand -> BULLISH for Gold
+        "higher_bias": "BULLISH",
+        "lower_bias": "BEARISH",
+        "weight": 0.85,
+    },
+    {
+        "keywords": ["geopolitical", "war", "conflict", "middle east", "gold reserves", "central bank gold", "banking crisis", "credit rating", "recession", "default", "vix"],
+        "category": "SAFE_HAVEN",
+        "description": "Safe-Haven & Geopolitical Risk",
+        # Rising geopolitical / systemic risk -> Safe-haven inflows -> BULLISH for Gold
+        "higher_bias": "BULLISH",
+        "lower_bias": "BEARISH",
+        "weight": 0.95,
     },
 ]
 

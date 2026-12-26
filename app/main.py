@@ -19,7 +19,9 @@ from app.indicators import (
 )
 from app.news_filter import check_news_filter, get_detailed_news_analysis
 from app.ai_commentary import get_ai_commentary
-from app.risk import calculate_risk_levels
+from app.risk import calculate_risk_levels, resolve_risk_params
+from app.signal_validator import validate_signal
+from app.telegram_alert import send_telegram_alert
 from app.scheduler import scheduled_analysis, get_latest_analysis
 from app.news_fetcher import refresh_news_calendar
 from app.mongo_db import save_news_analysis_to_db, get_latest_news_from_db
@@ -47,8 +49,8 @@ load_dotenv()
 
 app = FastAPI(
     title="Python Gold Trading Analysis API",
-    description="Automated XAU/USD technical analysis, Support & Resistance levels, multi-timeframe trends, auto TP/SL setup, duplicate entry protection, and economic news filter.",
-    version="2.1.0",
+    description="Automated XAU/USD pipeline: Twelve Data -> Python Analysis Engine (EMA, RSI, MACD, ATR, S/R) -> Ollama Local AI (qwen3.5:4b) -> Signal Validation (confidence, SL, TP, risk checks) -> Dashboard & Telegram Alerts.",
+    version="2.2.0",
 )
 
 # Enable CORS for Next.js frontend
@@ -111,6 +113,31 @@ def start_background_scheduler():
     scheduler.start()
     print("Gold analysis and news schedulers started")
 
+    # Verify Ollama local AI availability in terminal on startup
+    ai_enabled = os.getenv("AI_ENABLED", "false").lower() == "true"
+    ai_provider = os.getenv("AI_PROVIDER", "ollama").strip().lower()
+    ai_base_url = os.getenv("AI_BASE_URL", "http://localhost:11434").rstrip("/")
+    ai_model = os.getenv("AI_MODEL", "qwen3.5:4b").strip()
+    if not ai_enabled:
+        print("[AI] Disabled (set AI_ENABLED=true in .env to enable Ollama)")
+    elif ai_provider == "ollama" or "11434" in ai_base_url:
+        try:
+            import json as _json
+            import urllib.request as _urllib_req
+
+            tags_url = ai_base_url.removesuffix("/api/chat").removesuffix("/v1") + "/api/tags"
+            with _urllib_req.urlopen(tags_url, timeout=3) as resp:
+                tags_data = _json.loads(resp.read().decode("utf-8"))
+            models = [m.get("name") for m in tags_data.get("models", [])]
+            if ai_model in models:
+                print(f"[AI] Ollama RUNNING: {ai_base_url} | model={ai_model} (READY)")
+            else:
+                print(f"[AI] WARNING: Ollama running at {ai_base_url}, but model '{ai_model}' not found. Available: {models}")
+        except Exception as ai_exc:
+            print(f"[AI] WARNING: Ollama NOT reachable at {ai_base_url} ({ai_exc})")
+    else:
+        print(f"[AI] Enabled: provider={ai_provider} | model={ai_model}")
+
 
 @app.on_event("shutdown")
 def stop_background_scheduler():
@@ -125,6 +152,13 @@ def health():
     return {
         "status": "ok",
         "service": "python-gold-trading",
+        "version": app.version,
+        "ai": {
+            "enabled": os.getenv("AI_ENABLED", "false").lower() == "true",
+            "provider": os.getenv("AI_PROVIDER", "ollama"),
+            "base_url": os.getenv("AI_BASE_URL", "http://localhost:11434"),
+            "model": os.getenv("AI_MODEL", "qwen3.5:4b"),
+        },
         "scheduler_running": scheduler.running,
         "live_market": {
             "status": market.connection_status,
@@ -379,9 +413,19 @@ def get_chart_data_for_nextjs(
     """
     try:
         entry_candles = get_gold_candles(interval=interval, outputsize=max(limit + 50, 100))
+        m15_candles = None
         htf_candles = None
+        h4_candles = None
+        try:
+            m15_candles = entry_candles if interval in ("15min", "15m") else get_gold_candles(interval="15min", outputsize=100)
+        except Exception:
+            pass
         try:
             htf_candles = get_gold_candles(interval=analysis_timeframe, outputsize=100)
+        except Exception:
+            pass
+        try:
+            h4_candles = htf_candles if analysis_timeframe == "4h" else get_gold_candles(interval="4h", outputsize=100)
         except Exception:
             pass
 
@@ -390,6 +434,8 @@ def get_chart_data_for_nextjs(
             htf_df=htf_candles,
             entry_tf=interval,
             htf_tf=analysis_timeframe,
+            m15_df=m15_candles,
+            h4_df=h4_candles,
         )
 
         news = check_news_filter()
@@ -523,12 +569,22 @@ def gold_analysis(
         # 1. Fetch Entry Timeframe candles
         entry_candles = get_gold_candles(interval=entry_timeframe, outputsize=100)
 
-        # 2. Fetch Higher Timeframe candles for S&R and macro trend
+        # 2. Fetch 15m, 1H, and 4H candles for strict 4-timeframe confluence
+        m15_candles = None
         htf_candles = None
+        h4_candles = None
+        try:
+            m15_candles = entry_candles if entry_timeframe in ("15min", "15m") else get_gold_candles(interval="15min", outputsize=100)
+        except Exception as e:
+            print(f"Warning: could not fetch 15min candles: {e}")
         try:
             htf_candles = get_gold_candles(interval=analysis_timeframe, outputsize=100)
         except Exception as e:
             print(f"Warning: could not fetch {analysis_timeframe} candles: {e}")
+        try:
+            h4_candles = htf_candles if analysis_timeframe == "4h" else get_gold_candles(interval="4h", outputsize=100)
+        except Exception as e:
+            print(f"Warning: could not fetch 4h candles: {e}")
 
         # 3. Generate multi-timeframe technical analysis with S&R and setup
         analysis = generate_multi_timeframe_signal(
@@ -536,6 +592,8 @@ def gold_analysis(
             htf_df=htf_candles,
             entry_tf=entry_timeframe,
             htf_tf=analysis_timeframe,
+            m15_df=m15_candles,
+            h4_df=h4_candles,
         )
 
         # 4. Check Economic News calendar & news analysis
@@ -558,12 +616,20 @@ def gold_analysis(
             final_signal = "WAIT"
             final_reason = f"Execution blocked by news filter: {news.get('reason')}"
 
-        # 5. Calculate SL and TP levels
+        # 5. Ollama Local AI interpretation (qwen3.5:4b) — also suggests safe dynamic risk config
+        ai = get_ai_commentary(analysis, news_analysis)
+        risk_params = resolve_risk_params(ai)
+
+        # 6. Calculate SL and TP levels using AI-calibrated params (or .env fallback)
         risk_calc = calculate_risk_levels(
             signal=raw_signal if raw_signal in ("BUY", "SELL") else None,
             price=price,
             atr=analysis.get("technical_indicators", {}).get("atr14"),
+            risk_reward=risk_params["risk_reward"],
+            atr_multiplier=risk_params["atr_multiplier"],
             support_resistance=sr_levels,
+            min_sl_risk=risk_params["min_sl_risk"],
+            max_sl_risk=risk_params["max_sl_risk"],
         )
 
         potential_sl = risk_calc.get("sl") if risk_calc else (technical_setup.get("sl") if technical_setup else None)
@@ -614,7 +680,7 @@ def gold_analysis(
                 "tp1": risk_calc.get("tp1") if risk_calc else base_setup.get("tp1"),
                 "tp2": risk_calc.get("tp2") if risk_calc else base_setup.get("tp2"),
                 "tp3": risk_calc.get("tp3") if risk_calc else base_setup.get("tp3"),
-                "risk_reward_ratio": risk_calc.get("risk_reward_ratio", 2.0) if risk_calc else 2.0,
+                "risk_reward_ratio": risk_calc.get("risk_reward_ratio", 1.5) if risk_calc else 1.5,
                 "risk_distance": risk_calc.get("sl_distance") if risk_calc else base_setup.get("risk_distance"),
                 "reward_distance": risk_calc.get("tp_distance") if risk_calc else base_setup.get("reward_distance"),
                 "confidence": base_setup.get("confidence", "MEDIUM"),
@@ -624,12 +690,28 @@ def gold_analysis(
             if news_blocked:
                 setup_data["news_restriction"] = f"Trade setup is technically ready ({raw_signal}), but entry is delayed until high-impact news window clears."
 
-        # 7. Optional AI commentary
-        ai = get_ai_commentary(analysis, news_analysis)
+        # 7. Signal Validation (confidence calibration, SL/TP & risk checks)
+        base_confidence = (technical_setup or {}).get("confidence", "LOW")
+        validation = validate_signal(
+            raw_signal=raw_signal,
+            final_signal=final_signal,
+            price=price,
+            risk_levels=risk_calc,
+            news_filter=news,
+            ai_analysis=ai,
+            technical_indicators=analysis.get("technical_indicators"),
+            market_closed=is_market_closed(),
+            duplicate_prevented=bool(trade_exec.get("duplicate_prevented")),
+            base_confidence=base_confidence,
+        )
+        if setup_data is not None:
+            setup_data["confidence"] = validation["confidence_label"]
+            setup_data["confidence_score"] = validation["confidence_score"]
 
         payload = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "symbol": "XAU/USD",
+            "version": app.version,
             "price": price,
             "current_price": price,
             "action": trade_exec.get("action"),
@@ -649,8 +731,12 @@ def gold_analysis(
             "support_resistance": sr_levels,
             "multi_timeframe": {
                 "analysis_timeframe": analysis_timeframe,
+                "h4_trend": (analysis.get("timeframe_analysis", {}).get("4h") or {}).get("trend"),
+                "h4_rsi": (analysis.get("timeframe_analysis", {}).get("4h") or {}).get("rsi14"),
                 "htf_trend": analysis.get("higher_timeframe_analysis", {}).get("trend"),
                 "htf_rsi": analysis.get("higher_timeframe_analysis", {}).get("rsi14"),
+                "m15_trend": (analysis.get("timeframe_analysis", {}).get("15min") or {}).get("trend"),
+                "m15_rsi": (analysis.get("timeframe_analysis", {}).get("15min") or {}).get("rsi14"),
                 "entry_timeframe": entry_timeframe,
                 "ltf_signal": raw_signal,
                 "timeframe_aligned": raw_signal != "WAIT" and (raw_signal in analysis.get("higher_timeframe_analysis", {}).get("trend", "")),
@@ -659,10 +745,25 @@ def gold_analysis(
             "news_filter": news,
             "news_analysis": news_analysis,
             "risk_levels": risk_calc,
+            "risk_config": risk_params,
             "ai_analysis": ai,
+            "signal_validation": validation,
+            "pipeline_flow": [
+                "Market Data Provider (Twelve Data)",
+                "Python Analysis Engine (EMA, RSI, MACD, ATR, S/R)",
+                f"Ollama Local AI ({ai.get('model') or os.getenv('AI_MODEL', 'qwen3.5:4b')})",
+                "Signal Validation (Confidence, SL, TP, Risk checks)",
+                "Dashboard & Telegram Alerts",
+            ],
             "trading_mode": "analysis_only",
             "real_orders_enabled": False,
         }
+
+        if payload.get("is_new_entry") and validation.get("approved"):
+            try:
+                send_telegram_alert(payload)
+            except Exception:
+                pass
 
         # Store analysis result and confirmed signals in MongoDB
         if payload.get("is_new_entry") or payload.get("signal") in ("BUY", "SELL") or payload.get("has_setup"):
@@ -730,13 +831,13 @@ def get_active_position():
 
         if not is_consistent:
             if direction == "BUY":
-                tp1 = round(entry_price + (actual_risk * 1.5), 3)
-                tp2 = round(trade_tp, 3) if trade_tp > tp1 else round(entry_price + (actual_risk * 2.0), 3)
-                tp3 = round(max(entry_price + (actual_risk * 3.0), tp2 + (actual_risk * 0.5)), 3)
+                tp1 = round(entry_price + (actual_risk * 1.0), 3)
+                tp2 = round(trade_tp, 3) if trade_tp > tp1 else round(entry_price + (actual_risk * 1.5), 3)
+                tp3 = round(max(entry_price + (actual_risk * 2.5), tp2 + (actual_risk * 0.5)), 3)
             else:
-                tp1 = round(entry_price - (actual_risk * 1.5), 3)
-                tp2 = round(trade_tp, 3) if trade_tp < tp1 else round(entry_price - (actual_risk * 2.0), 3)
-                tp3 = round(min(entry_price - (actual_risk * 3.0), tp2 - (actual_risk * 0.5)), 3)
+                tp1 = round(entry_price - (actual_risk * 1.0), 3)
+                tp2 = round(trade_tp, 3) if trade_tp < tp1 else round(entry_price - (actual_risk * 1.5), 3)
+                tp3 = round(min(entry_price - (actual_risk * 2.5), tp2 - (actual_risk * 0.5)), 3)
 
             trade["tp1"] = tp1
             trade["tp2"] = tp2
@@ -913,9 +1014,9 @@ def gold_multi_timeframe_overview():
         trend_4h = analyze_timeframe_trend(df_4h, "4h")
         trend_1h = analyze_timeframe_trend(df_1h, "1h")
 
-        # Setups for 5m and 15m
-        setup_5m = generate_multi_timeframe_signal(df_5m, df_1h, entry_tf="5min", htf_tf="1h")
-        setup_15m = generate_multi_timeframe_signal(df_15m, df_4h, entry_tf="15min", htf_tf="4h")
+        # Setups for 5m and 15m using full 4H + 1H + 15m confluence
+        setup_5m = generate_multi_timeframe_signal(df_5m, df_1h, entry_tf="5min", htf_tf="1h", m15_df=df_15m, h4_df=df_4h)
+        setup_15m = generate_multi_timeframe_signal(df_15m, df_4h, entry_tf="15min", htf_tf="4h", m15_df=df_15m, h4_df=df_4h)
 
         # News analysis
         news = check_news_filter()
