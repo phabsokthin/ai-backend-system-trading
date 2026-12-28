@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from app.market_data import get_gold_candles
+from app.market_data import get_gold_candles, get_live_price_from_twelvedata
 from app.indicators import (
     generate_signal,
     generate_multi_timeframe_signal,
@@ -22,7 +22,7 @@ from app.ai_commentary import get_ai_commentary
 from app.risk import calculate_risk_levels, resolve_risk_params
 from app.signal_validator import validate_signal
 from app.telegram_alert import send_telegram_alert
-from app.scheduler import scheduled_analysis, get_latest_analysis
+from app.scheduler import scheduled_analysis, scheduled_btc_analysis, get_latest_analysis
 from app.news_fetcher import refresh_news_calendar
 from app.mongo_db import save_news_analysis_to_db, get_latest_news_from_db
 from app.trade_manager import (
@@ -99,6 +99,18 @@ def start_background_scheduler():
         next_run_time=datetime.now(timezone.utc),
     )
 
+    # Scheduled BTC/USD analysis job (every 5 minutes, 24/7)
+    scheduler.add_job(
+        scheduled_btc_analysis,
+        trigger="interval",
+        minutes=5,
+        id="btc_analysis",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        next_run_time=datetime.now(timezone.utc),
+    )
+
     # Scheduled news refresh job (every 30 minutes)
     scheduler.add_job(
         refresh_news_calendar,
@@ -111,7 +123,7 @@ def start_background_scheduler():
     )
 
     scheduler.start()
-    print("Gold analysis and news schedulers started")
+    print("Gold analysis, BTC/USD 24/7 analysis, and news schedulers started")
 
     # Verify Ollama local AI availability in terminal on startup
     ai_enabled = os.getenv("AI_ENABLED", "false").lower() == "true"
@@ -181,9 +193,31 @@ _last_streamed_bid: Optional[float] = None
 _last_streamed_ask: Optional[float] = None
 
 @app.get("/api/live-price")
-def get_live_price():
+def get_live_price(symbol: str = Query("XAU/USD", description="Symbol name, e.g. XAU/USD or BTC/USD")):
     """Fast real-time price snapshot from Twelve Data or MT5 if enabled."""
     global _last_streamed_price, _last_streamed_bid, _last_streamed_ask
+
+    norm_symbol = symbol.strip().upper()
+    if norm_symbol != "XAU/USD":
+        spot_price = get_live_price_from_twelvedata(norm_symbol)
+        if spot_price is None:
+            try:
+                raw = get_gold_candles(interval="5min", outputsize=5, symbol=norm_symbol)
+                if raw is not None and not raw.empty:
+                    spot_price = float(raw.iloc[-1]["close"])
+            except Exception:
+                pass
+        return {
+            "success": spot_price is not None,
+            "symbol": norm_symbol,
+            "price": spot_price,
+            "bid": spot_price,
+            "ask": spot_price,
+            "status": "connected" if spot_price is not None else "unavailable",
+            "source": "Twelve Data",
+            "last_tick_at": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        }
     if is_mt5_enabled():
         mt5_tick = get_mt5_live_tick("XAUUSD")
         if mt5_tick is not None and mt5_tick.get("price"):
@@ -247,15 +281,40 @@ def get_live_price():
 
 
 @app.websocket("/ws/live")
-async def websocket_live_market(websocket: WebSocket):
+async def websocket_live_market(
+    websocket: WebSocket,
+    symbol: str = Query("XAU/USD", description="Symbol to stream, e.g. XAU/USD or BTC/USD"),
+):
     """
     Real-Time WebSocket Feed for Next.js:
-    Streams live XAU/USD price ticks directly to the frontend chart from Twelve Data (or MT5 if enabled).
-    Guarantees continuous valid price updates without null gaps.
+    Streams live XAU/USD or BTC/USD price ticks directly to the frontend chart.
     """
     global _last_streamed_price, _last_streamed_bid, _last_streamed_ask
     await websocket.accept()
+    norm_symbol = symbol.strip().upper()
     try:
+        if norm_symbol != "XAU/USD":
+            last_sym_price: Optional[float] = None
+            while True:
+                spot = await asyncio.to_thread(get_live_price_from_twelvedata, norm_symbol, 2.0)
+                if spot is not None:
+                    last_sym_price = spot
+                if last_sym_price is not None:
+                    ts_now = time.time()
+                    await websocket.send_json({
+                        "type": "tick",
+                        "symbol": norm_symbol,
+                        "price": last_sym_price,
+                        "bid": last_sym_price,
+                        "ask": last_sym_price,
+                        "status": "connected",
+                        "source": "Twelve Data",
+                        "last_tick_at": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": ts_now,
+                        "time": ts_now,
+                    })
+                await asyncio.sleep(2.0)
+
         while True:
             mt5_tick = None
             if is_mt5_enabled():
@@ -341,7 +400,38 @@ def get_candles_for_nextjs(
     Uses MT5 terminal candles if connected so the chart price matches MT5 execution 100%.
     Falls back to LiveGoldMarket WebSocket and Twelve Data.
     """
-    # 1. Try real-time candles from connected MT5 terminal first (if MT5 enabled)
+    # 1. Try real-time candles from connected MT5 terminal first (if MT5 enabled and XAU/USD)
+    norm_symbol = symbol.strip().upper()
+    if norm_symbol != "XAU/USD":
+        try:
+            raw_candles = get_gold_candles(interval=interval, outputsize=max(limit + 50, 100), symbol=norm_symbol)
+            if include_indicators:
+                candles_data = format_candles_for_frontend(raw_candles, limit=limit)
+            else:
+                recent = raw_candles.tail(limit).copy()
+                recent["datetime"] = recent["datetime"].astype(str)
+                candles_data = recent.to_dict(orient="records")
+
+            current_price = get_live_price_from_twelvedata(norm_symbol)
+            if current_price is None and len(raw_candles) > 0:
+                current_price = float(raw_candles.iloc[-1]["close"])
+
+            return {
+                "success": True,
+                "symbol": norm_symbol,
+                "interval": interval,
+                "count": len(candles_data),
+                "current_price": current_price,
+                "connection_status": "connected",
+                "source": "Twelve Data",
+                "candles": candles_data,
+            }
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Unable to retrieve {norm_symbol} candles: {exc}",
+            )
+
     if is_mt5_enabled():
         try:
             mt5_df = get_mt5_candles(symbol=symbol, interval=interval, limit=limit)
@@ -692,6 +782,7 @@ def gold_analysis(
 
         # 7. Signal Validation (confidence calibration, SL/TP & risk checks)
         base_confidence = (technical_setup or {}).get("confidence", "LOW")
+        gold_market_closed, _ = is_market_closed()
         validation = validate_signal(
             raw_signal=raw_signal,
             final_signal=final_signal,
@@ -700,7 +791,7 @@ def gold_analysis(
             news_filter=news,
             ai_analysis=ai,
             technical_indicators=analysis.get("technical_indicators"),
-            market_closed=is_market_closed(),
+            market_closed=gold_market_closed,
             duplicate_prevented=bool(trade_exec.get("duplicate_prevented")),
             base_confidence=base_confidence,
         )
@@ -759,21 +850,20 @@ def gold_analysis(
             "real_orders_enabled": False,
         }
 
-        if payload.get("is_new_entry") and validation.get("approved"):
+        if payload.get("is_new_entry") or (payload.get("signal") in ("BUY", "SELL") and payload.get("has_setup") and not payload.get("duplicate_prevented")):
             try:
-                send_telegram_alert(payload)
+                payload["telegram_alert"] = send_telegram_alert(payload)
             except Exception:
                 pass
 
-        # Store analysis result and confirmed signals in MongoDB
-        if payload.get("is_new_entry") or payload.get("signal") in ("BUY", "SELL") or payload.get("has_setup"):
-            try:
-                from app.mongo_db import save_analysis, save_signal_to_db
-                save_analysis(payload)
-                if payload.get("signal") in ("BUY", "SELL"):
-                    save_signal_to_db(payload)
-            except Exception:
-                pass
+        # Store every analysis result in MongoDB; BUY/SELL signals are also stored in 'signals' collection
+        try:
+            from app.mongo_db import save_analysis, save_signal_to_db
+            analysis_id = save_analysis(payload)
+            if payload.get("signal") in ("BUY", "SELL"):
+                save_signal_to_db(payload, analysis_id=analysis_id)
+        except Exception:
+            pass
 
         return payload
 
@@ -781,6 +871,158 @@ def gold_analysis(
         raise HTTPException(
             status_code=502,
             detail=f"Analysis failed; no trade should be placed: {exc}",
+        )
+
+
+@app.get("/api/analysis/btc")
+@app.get("/analysis/btc")
+def btc_analysis(
+    analysis_timeframe: str = Query(
+        "1h",
+        regex="^(1h|4h|1day|1d)$",
+        description="Higher Timeframe for macro trend and Support/Resistance: 1h, 4h, or 1day",
+    ),
+    entry_timeframe: str = Query(
+        "5min",
+        regex="^(5min|15min|5m|15m)$",
+        description="Entry Timeframe for micro trigger: 5min or 15min",
+    ),
+):
+    """
+    Comprehensive Bitcoin (BTC/USD) Analysis Pipeline:
+    Twelve Data BTC/USD -> Python Analysis Engine -> Ollama Local AI (qwen3.5:4b) -> Signal Validation.
+    """
+    try:
+        entry_candles = get_gold_candles(interval=entry_timeframe, outputsize=100, symbol="BTC/USD")
+        m15_candles = None
+        htf_candles = None
+        h4_candles = None
+        try:
+            m15_candles = entry_candles if entry_timeframe in ("15min", "15m") else get_gold_candles(interval="15min", outputsize=100, symbol="BTC/USD")
+        except Exception:
+            pass
+        try:
+            htf_candles = get_gold_candles(interval=analysis_timeframe, outputsize=100, symbol="BTC/USD")
+        except Exception:
+            pass
+        try:
+            h4_candles = htf_candles if analysis_timeframe == "4h" else get_gold_candles(interval="4h", outputsize=100, symbol="BTC/USD")
+        except Exception:
+            pass
+
+        analysis = generate_multi_timeframe_signal(
+            entry_df=entry_candles,
+            htf_df=htf_candles,
+            entry_tf=entry_timeframe,
+            htf_tf=analysis_timeframe,
+            m15_df=m15_candles,
+            h4_df=h4_candles,
+        )
+
+        live_spot = get_live_price_from_twelvedata("BTC/USD")
+        price = live_spot if live_spot is not None else analysis.get("price")
+        sr_levels = analysis.get("support_resistance", {})
+        raw_signal = analysis.get("signal", "WAIT")
+        raw_reason = analysis.get("reason", "No valid technical signal")
+
+        news = check_news_filter()
+        news_analysis = news.get("news_analysis")
+        news_blocked = not news.get("allowed", False)
+        final_signal = "WAIT" if news_blocked else raw_signal
+        final_reason = f"Execution blocked by news filter: {news.get('reason')}" if news_blocked else raw_reason
+
+        # Run Ollama Local AI (with BTC/USD symbol context)
+        btc_analysis_ctx = dict(analysis)
+        btc_analysis_ctx["symbol"] = "BTC/USD"
+        ai = get_ai_commentary(btc_analysis_ctx, news_analysis)
+        risk_params = resolve_risk_params(ai)
+
+        # BTC/USD moves in larger dollar increments than Gold; scale SL bounds by ATR
+        atr = float(analysis.get("technical_indicators", {}).get("atr14") or 100.0)
+        btc_min_sl = max(25.0, round(atr * 0.8, 2))
+        btc_max_sl = max(btc_min_sl * 2.0, round(atr * 3.5, 2))
+
+        risk_calc = calculate_risk_levels(
+            signal=raw_signal if raw_signal in ("BUY", "SELL") else None,
+            price=price,
+            atr=atr,
+            risk_reward=risk_params["risk_reward"],
+            atr_multiplier=risk_params["atr_multiplier"],
+            support_resistance=sr_levels,
+            min_sl_risk=btc_min_sl,
+            max_sl_risk=btc_max_sl,
+        )
+
+        base_confidence = (analysis.get("setup") or {}).get("confidence", "LOW")
+        validation = validate_signal(
+            raw_signal=raw_signal,
+            final_signal=final_signal,
+            price=price,
+            risk_levels=risk_calc,
+            news_filter=news,
+            ai_analysis=ai,
+            technical_indicators=analysis.get("technical_indicators"),
+            market_closed=False,  # Crypto trades 24/7
+            duplicate_prevented=False,
+            base_confidence=base_confidence,
+        )
+
+        payload = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "symbol": "BTC/USD",
+            "version": app.version,
+            "price": price,
+            "current_price": price,
+            "signal": final_signal,
+            "reason": final_reason,
+            "has_setup": bool(raw_signal in ("BUY", "SELL") and risk_calc),
+            "take_profit": risk_calc.get("tp") if risk_calc else None,
+            "stop_loss": risk_calc.get("sl") if risk_calc else None,
+            "tp": risk_calc.get("tp") if risk_calc else None,
+            "sl": risk_calc.get("sl") if risk_calc else None,
+            "support_resistance": sr_levels,
+            "multi_timeframe": {
+                "analysis_timeframe": analysis_timeframe,
+                "h4_trend": (analysis.get("timeframe_analysis", {}).get("4h") or {}).get("trend"),
+                "h4_rsi": (analysis.get("timeframe_analysis", {}).get("4h") or {}).get("rsi14"),
+                "htf_trend": analysis.get("higher_timeframe_analysis", {}).get("trend"),
+                "htf_rsi": analysis.get("higher_timeframe_analysis", {}).get("rsi14"),
+                "m15_trend": (analysis.get("timeframe_analysis", {}).get("15min") or {}).get("trend"),
+                "m15_rsi": (analysis.get("timeframe_analysis", {}).get("15min") or {}).get("rsi14"),
+                "entry_timeframe": entry_timeframe,
+                "ltf_signal": raw_signal,
+            },
+            "technical_indicators": analysis.get("technical_indicators"),
+            "news_filter": news,
+            "news_analysis": news_analysis,
+            "risk_levels": risk_calc,
+            "risk_config": risk_params,
+            "ai_analysis": ai,
+            "signal_validation": validation,
+            "trading_mode": "analysis_only",
+            "real_orders_enabled": False,
+        }
+
+        if validation.get("approved") or final_signal in ("BUY", "SELL"):
+            try:
+                payload["telegram_alert"] = send_telegram_alert(payload)
+            except Exception:
+                pass
+
+        # Store every BTC/USD analysis result in MongoDB; BUY/SELL signals are also stored in 'signals' collection
+        try:
+            from app.mongo_db import save_analysis, save_signal_to_db
+            analysis_id = save_analysis(payload)
+            if payload.get("signal") in ("BUY", "SELL"):
+                save_signal_to_db(payload, analysis_id=analysis_id)
+        except Exception:
+            pass
+
+        return payload
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"BTC/USD analysis failed: {exc}",
         )
 
 
@@ -1054,6 +1296,101 @@ def gold_multi_timeframe_overview():
         )
 
 
+@app.get("/api/news/btc")
+@app.get("/news/btc")
+def btc_news_endpoint(limit: int = Query(20, ge=5, le=50)):
+    """Retrieve live Bitcoin / crypto news headlines with sentiment tags plus USD macro catalysts affecting BTC/USD."""
+    import requests as _requests
+
+    bullish_kw = (
+        "etf inflow", "inflows", "rally", "surge", "bull", "ath", "all-time high",
+        "adoption", "approval", "approved", "accumulate", "buying", "breakout",
+        "rate cut", "dovish", "upgrade", "institutional", "gains", "soars",
+    )
+    bearish_kw = (
+        "outflow", "outflows", "crash", "plunge", "bear", "ban", "hack", "exploit",
+        "lawsuit", "sec", "fine", "crackdown", "selloff", "sell-off", "liquidation",
+        "rate hike", "hawkish", "drops", "falls", "fear", "slump", "recession",
+    )
+
+    articles = []
+    source_status = "ok"
+    try:
+        resp = _requests.get(
+            "https://min-api.cryptocompare.com/data/v2/news/",
+            params={"categories": "BTC", "lang": "EN"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        raw_items = resp.json().get("Data", [])[:limit]
+        for item in raw_items:
+            title = str(item.get("title") or "")
+            body = str(item.get("body") or "")
+            hay = f"{title} {body}".lower()
+            bull_hits = sum(1 for k in bullish_kw if k in hay)
+            bear_hits = sum(1 for k in bearish_kw if k in hay)
+            if bull_hits > bear_hits:
+                sentiment = "BULLISH"
+            elif bear_hits > bull_hits:
+                sentiment = "BEARISH"
+            else:
+                sentiment = "NEUTRAL"
+
+            ts = item.get("published_on")
+            published_iso = (
+                datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+                if ts
+                else datetime.now(timezone.utc).isoformat()
+            )
+            articles.append({
+                "id": str(item.get("id") or published_iso),
+                "title": title,
+                "body": body[:240] + ("..." if len(body) > 240 else ""),
+                "source": (item.get("source_info") or {}).get("name") or item.get("source") or "Crypto News",
+                "url": item.get("url") or "",
+                "imageurl": item.get("imageurl") or "",
+                "categories": item.get("categories") or "BTC",
+                "published_at": published_iso,
+                "sentiment": sentiment,
+            })
+    except Exception as exc:
+        source_status = f"unavailable: {type(exc).__name__}"
+
+    news = check_news_filter()
+    news_analysis = news.get("news_analysis") or {}
+    macro_events = (news_analysis.get("todays_events") or []) + (news_analysis.get("upcoming_events") or [])
+
+    bull_count = sum(1 for a in articles if a["sentiment"] == "BULLISH")
+    bear_count = sum(1 for a in articles if a["sentiment"] == "BEARISH")
+    neutral_count = len(articles) - bull_count - bear_count
+    overall_sentiment = (
+        "BULLISH" if bull_count > bear_count + 1
+        else "BEARISH" if bear_count > bull_count + 1
+        else "NEUTRAL"
+    )
+
+    return {
+        "success": True,
+        "symbol": "BTC/USD",
+        "source_status": source_status,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "summary": {
+            "total": len(articles),
+            "bullish": bull_count,
+            "bearish": bear_count,
+            "neutral": neutral_count,
+            "overall_sentiment": overall_sentiment,
+        },
+        "articles": articles,
+        "macro_filter": {
+            "allowed": news.get("allowed", True),
+            "reason": news.get("reason", ""),
+            "market_news_note": news_analysis.get("market_news_note", ""),
+            "events": macro_events[:10],
+        },
+    }
+
+
 @app.get("/api/news")
 @app.get("/api/news/calendar")
 @app.get("/news/calendar")
@@ -1224,10 +1561,13 @@ def get_signals_history_endpoint(limit: int = Query(50, ge=1, le=500)):
 
 
 @app.get("/api/analysis/history")
-def get_mongodb_analysis_history(limit: int = Query(50, ge=1, le=500)):
+def get_mongodb_analysis_history(
+    limit: int = Query(50, ge=1, le=500),
+    symbol: Optional[str] = Query(None, description="Optional symbol filter, e.g. XAU/USD or BTC/USD"),
+):
     """Retrieve historical analysis records saved in MongoDB 'analysis' collection."""
     from app.mongo_db import get_analysis_history
-    records = get_analysis_history(limit=limit)
+    records = get_analysis_history(limit=limit, symbol=symbol)
     return {
         "success": True,
         "count": len(records),

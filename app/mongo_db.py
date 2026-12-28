@@ -277,21 +277,22 @@ def get_latest_analysis_from_db() -> Optional[Dict[str, Any]]:
         return None
 
 
-def get_analysis_history(limit: int = 50) -> List[Dict[str, Any]]:
+def get_analysis_history(limit: int = 50, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieve historical analysis records from MongoDB ordered DESC (newest first).
-    Deduplicates both by candle timestamp slot and removes consecutive identical duplicate rows.
+    Deduplicates both by candle timestamp slot and removes consecutive identical duplicate rows per symbol.
     """
     if analysis_collection is None:
         return []
     try:
-        cursor = analysis_collection.find().sort([("timestamp_utc", -1), ("_id", -1)]).limit(limit * 4)
+        query_filter: Dict[str, Any] = {}
+        if symbol:
+            query_filter["symbol"] = symbol.strip().upper()
+        cursor = analysis_collection.find(query_filter).sort([("timestamp_utc", -1), ("_id", -1)]).limit(limit * 4)
         results = []
         seen_candle_slots = set()
 
-        last_p: Optional[float] = None
-        last_trend: Optional[str] = None
-        last_sig: Optional[str] = None
+        last_state_by_symbol: Dict[str, tuple] = {}
 
         for doc in cursor:
             if "_id" in doc:
@@ -307,6 +308,7 @@ def get_analysis_history(limit: int = 50) -> List[Dict[str, Any]]:
             if not doc.get("reason"):
                 doc["reason"] = doc.get("message") or "Analysis completed"
 
+            sym_val = str(doc.get("symbol") or "XAU/USD").upper()
             p_val = round(float(doc.get("current_price") or doc.get("price") or 0), 2)
             trend_val = str((doc.get("multi_timeframe") or {}).get("htf_trend") or "")
             sig_val = str(doc.get("signal") or "")
@@ -314,15 +316,16 @@ def get_analysis_history(limit: int = 50) -> List[Dict[str, Any]]:
             is_entry = bool(doc.get("is_new_entry"))
             is_close = act_val.startswith("CLOSE")
 
-            # Consecutive identical state suppression (collapse multiple identical rows)
+            # Consecutive identical state suppression per symbol
+            state_key = (p_val, trend_val, sig_val)
             if not is_entry and not is_close:
-                if last_p is not None and last_p == p_val and last_trend == trend_val and last_sig == sig_val:
+                if last_state_by_symbol.get(sym_val) == state_key:
                     continue
 
             # Deduplicate by candle time or 5-minute candle block
             candle_time = doc.get("candle_time")
             if candle_time:
-                candle_slot = f"{candle_time}_{doc.get('symbol', 'XAU/USD')}"
+                candle_slot = f"{candle_time}_{sym_val}"
             else:
                 ts_str = doc.get("timestamp_utc") or doc.get("created_at") or ""
                 candle_slot = None
@@ -330,7 +333,7 @@ def get_analysis_history(limit: int = 50) -> List[Dict[str, Any]]:
                     try:
                         dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
                         minute_slot = (dt.minute // 5) * 5
-                        candle_slot = f"{dt.year}_{dt.month}_{dt.day}_{dt.hour}_{minute_slot}_{doc.get('symbol', 'XAU/USD')}"
+                        candle_slot = f"{dt.year}_{dt.month}_{dt.day}_{dt.hour}_{minute_slot}_{sym_val}"
                     except Exception:
                         candle_slot = ts_str
 
@@ -339,9 +342,7 @@ def get_analysis_history(limit: int = 50) -> List[Dict[str, Any]]:
             if candle_slot:
                 seen_candle_slots.add(candle_slot)
 
-            last_p = p_val
-            last_trend = trend_val
-            last_sig = sig_val
+            last_state_by_symbol[sym_val] = state_key
 
             results.append(doc)
             if len(results) >= limit:

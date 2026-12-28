@@ -21,7 +21,7 @@ SYSTEM_PROMPT = (
     "In previous_news_view, assess how today's forecasts or actual numbers contrast against previous historical releases "
     "(e.g., whether economic momentum is accelerating or cooling, and what the resulting sentiment is for Gold). "
     "Also recommend safe dynamic risk parameters in risk_suggestion based on ATR, volatility, Support/Resistance distance, and news risk. "
-    "Return ONLY valid JSON with these fields: "
+    "Return ONLY valid JSON (keep each text field concise, 1-2 sentences) with these fields: "
     "trend (bullish, bearish, or neutral), "
     "ai_confidence (integer from 0 to 100), "
     "support_resistance_view (string explaining key price barriers), "
@@ -116,7 +116,7 @@ def _normalize_commentary(result: dict, model: str, provider: str) -> dict:
 
 
 def _extract_json(content: str) -> dict:
-    """Parse JSON response, handling optional markdown fences if present."""
+    """Parse JSON response, handling optional markdown fences or surrounding text."""
     text = content.strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -125,7 +125,14 @@ def _extract_json(content: str) -> dict:
         if lines and lines[-1].strip().startswith("```"):
             lines = lines[:-1]
         text = "\n".join(lines).strip()
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(text[start : end + 1])
+        raise
 
 
 def _call_ollama(base_url: str, model: str, prompt_data: dict, timeout: float = 45.0) -> dict:
@@ -147,6 +154,7 @@ def _call_ollama(base_url: str, model: str, prompt_data: dict, timeout: float = 
         "format": "json",
         "options": {
             "temperature": 0.1,
+            "num_predict": 1500,
         },
     }
 
@@ -231,7 +239,7 @@ def _build_compact_prompt_data(market_analysis: dict, news_analysis: Optional[di
         }
 
     return {
-        "symbol": "XAU/USD",
+        "symbol": market_analysis.get("symbol", "XAU/USD"),
         "price": market_analysis.get("price"),
         "entry_timeframe": market_analysis.get("entry_timeframe"),
         "analysis_timeframe": market_analysis.get("analysis_timeframe"),
@@ -269,7 +277,7 @@ def get_ai_commentary(market_analysis: dict, news_analysis: Optional[dict] = Non
         "AI_MODEL",
         "qwen3.5:4b" if provider == "ollama" else "gpt-4.1-mini",
     )
-    timeout = float(os.getenv("AI_TIMEOUT_SECONDS", "45"))
+    timeout = float(os.getenv("AI_TIMEOUT_SECONDS", "120"))
     prompt_data = _build_compact_prompt_data(market_analysis, news_analysis)
 
     # Auto-detect Ollama when base_url targets port 11434 or /api/chat
@@ -301,6 +309,16 @@ def get_ai_commentary(market_analysis: dict, news_analysis: Optional[dict] = Non
             "commentary": None,
             "reason": f"Ollama local server unreachable at {base_url}; ensure Ollama is running with {model}",
         }
+    except TimeoutError as exc:
+        logger.warning("Ollama AI timed out after %ss (model=%s): %s", timeout, model, exc)
+        return {
+            "enabled": True,
+            "status": "unavailable",
+            "provider": "ollama" if is_ollama else provider,
+            "model": model,
+            "commentary": None,
+            "reason": f"Ollama request timed out after {int(timeout)}s (model={model})",
+        }
     except Exception as exc:
         logger.warning("AI commentary failed (provider=%s, model=%s): %s", provider, model, exc)
         return {
@@ -309,5 +327,5 @@ def get_ai_commentary(market_analysis: dict, news_analysis: Optional[dict] = Non
             "provider": "ollama" if is_ollama else provider,
             "model": model,
             "commentary": None,
-            "reason": "AI provider request failed; check server logs and configuration",
+            "reason": f"AI provider request failed ({type(exc).__name__}): check server logs and configuration",
         }

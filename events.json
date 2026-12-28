@@ -1,8 +1,8 @@
 {
   "verified": true,
-  "updated_at": "2026-12-25T10:20:18.418951+00:00",
+  "updated_at": "2026-12-28T09:26:03.488686+00:00",
   "source": "https://news-forex.netlify.app/api/high-impact",
-  "date_queried": "2026-12-25",
+  "date_queried": "2026-12-28",
   "timezone_used": "Asia/Phnom_Penh",
   "scope": "today_only",
   "total_events": 0,

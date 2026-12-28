@@ -14,6 +14,8 @@ def validate_signal(
     market_closed: bool = False,
     duplicate_prevented: bool = False,
     base_confidence: str = "LOW",
+    min_sl_risk: Optional[float] = None,
+    max_sl_risk: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Signal Validation layer:
@@ -26,7 +28,9 @@ def validate_signal(
 
     norm_raw = (raw_signal or "WAIT").upper()
     norm_final = (final_signal or "WAIT").upper()
-    min_risk, max_risk = get_sl_risk_bounds()
+    eff_min = min_sl_risk if min_sl_risk is not None else (risk_levels or {}).get("min_sl_risk")
+    eff_max = max_sl_risk if max_sl_risk is not None else (risk_levels or {}).get("max_sl_risk")
+    min_risk, max_risk = get_sl_risk_bounds(eff_min, eff_max)
 
     # 1. Base technical confidence score (0-100)
     base_map = {"HIGH": 72, "MEDIUM": 55, "LOW": 35}
