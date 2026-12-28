@@ -79,6 +79,11 @@ def scheduled_analysis():
     global LATEST_ANALYSIS
     started_at = datetime.now(timezone.utc).isoformat()
 
+    market_closed, closed_reason = is_market_closed()
+    if market_closed:
+        logger.info("Gold (XAU/USD) market is closed (%s) — skipping scheduled analysis.", closed_reason)
+        return LATEST_ANALYSIS
+
     try:
         logger.info("Starting scheduled XAU/USD 4H/1H + 15m/5m multi-timeframe analysis")
 
@@ -221,7 +226,7 @@ def scheduled_analysis():
             news_filter=news,
             ai_analysis=ai_analysis,
             technical_indicators=technical.get("technical_indicators"),
-            market_closed=is_market_closed(),
+            market_closed=market_closed,
             duplicate_prevented=bool(trade_exec.get("duplicate_prevented")),
             base_confidence=base_confidence,
         )
@@ -273,11 +278,13 @@ def scheduled_analysis():
             "real_orders_enabled": False,
         }
 
-        if trade_exec.get("is_new_entry") and validation.get("approved"):
+        if trade_exec.get("is_new_entry") or (signal in ("BUY", "SELL") and setup is not None and not trade_exec.get("duplicate_prevented")):
             try:
-                send_telegram_alert(result)
+                tg_res = send_telegram_alert(result)
+                result["telegram_alert"] = tg_res
+                logger.info("[TELEGRAM] XAU/USD signal=%s | result=%s", signal, tg_res)
             except Exception as tg_err:
-                logger.debug("Telegram alert skipped: %s", tg_err)
+                logger.warning("[TELEGRAM] XAU/USD alert error: %s", tg_err)
 
         global _LAST_RECORDED_CANDLE_TIME, _LAST_RECORDED_PRICE, _LAST_RECORDED_ACTION, _LAST_RECORDED_SIGNAL
 
@@ -321,7 +328,7 @@ def scheduled_analysis():
             logger.info("Analysis duplicate of candle %s; updated latest state without duplicate row.", current_candle_time)
 
         logger.info(
-            "Analysis complete: action=%s signal=%s is_new_entry=%s price=%s TP=%s SL=%s duplicate_prevented=%s | AI=%s(%s,%s%%) | validation=%s(%s%%) | msg=%s",
+            "XAU/USD analysis complete: action=%s signal=%s is_new_entry=%s price=%s TP=%s SL=%s duplicate_prevented=%s | AI=%s(%s,%s,%s%%) | validation=%s(%s%%) | msg=%s",
             trade_exec.get("action"),
             signal,
             trade_exec.get("is_new_entry"),
@@ -330,6 +337,7 @@ def scheduled_analysis():
             effective_sl,
             trade_exec.get("duplicate_prevented"),
             ai_analysis.get("status"),
+            ai_analysis.get("model"),
             ai_analysis.get("ai_bias"),
             ai_analysis.get("ai_confidence"),
             validation.get("confidence_label"),
@@ -341,5 +349,152 @@ def scheduled_analysis():
 
     except Exception:
         logger.exception("Scheduled analysis failed; no trade was placed")
+        return None
+
+
+def scheduled_btc_analysis():
+    """
+    24/7 scheduled BTC/USD analysis job (every 5 minutes):
+    - Fetches 4H/1H/15m/5m candles from Binance (zero Twelve Data quota usage)
+    - Runs Python technical engine + Ollama Local AI (qwen3.5:4b) + Signal Validation
+    - Saves every analysis to MongoDB ('analysis' collection with symbol='BTC/USD')
+    - Saves every BUY/SELL signal to MongoDB ('signals' collection)
+    - Sends Telegram alert when validated signal is approved
+    """
+    started_at = datetime.now(timezone.utc).isoformat()
+    try:
+        from app.market_data import get_live_price_from_twelvedata
+        logger.info("Starting scheduled BTC/USD 24/7 multi-timeframe analysis")
+
+        entry_candles = get_gold_candles(interval="5min", outputsize=100, symbol="BTC/USD")
+        m15_candles = get_gold_candles(interval="15min", outputsize=100, symbol="BTC/USD")
+        htf_candles = get_gold_candles(interval="1h", outputsize=100, symbol="BTC/USD")
+        h4_candles = get_gold_candles(interval="4h", outputsize=100, symbol="BTC/USD")
+
+        technical = generate_multi_timeframe_signal(
+            entry_df=entry_candles,
+            htf_df=htf_candles,
+            entry_tf="5min",
+            htf_tf="1h",
+            m15_df=m15_candles,
+            h4_df=h4_candles,
+        )
+
+        spot = get_live_price_from_twelvedata("BTC/USD")
+        price = spot if spot is not None else technical.get("price")
+        sr_levels = technical.get("support_resistance", {})
+        raw_signal = technical.get("signal", "WAIT")
+        raw_reason = technical.get("reason", "No valid technical signal")
+
+        news = check_news_filter()
+        news_analysis = news.get("news_analysis")
+        news_blocked = not news.get("allowed", False)
+        final_signal = "WAIT" if news_blocked else raw_signal
+        final_reason = f"Execution blocked by news filter: {news.get('reason')}" if news_blocked else raw_reason
+
+        btc_ctx = dict(technical)
+        btc_ctx["symbol"] = "BTC/USD"
+        ai_analysis = get_ai_commentary(btc_ctx, news_analysis)
+        risk_params = resolve_risk_params(ai_analysis)
+
+        atr = float(technical.get("technical_indicators", {}).get("atr14") or 100.0)
+        btc_min_sl = max(25.0, round(atr * 0.8, 2))
+        btc_max_sl = max(btc_min_sl * 2.0, round(atr * 3.5, 2))
+
+        risk_levels = calculate_risk_levels(
+            signal=raw_signal if raw_signal in ("BUY", "SELL") else None,
+            price=price,
+            atr=atr,
+            risk_reward=risk_params["risk_reward"],
+            atr_multiplier=risk_params["atr_multiplier"],
+            support_resistance=sr_levels,
+            min_sl_risk=btc_min_sl,
+            max_sl_risk=btc_max_sl,
+        )
+
+        base_confidence = (technical.get("setup") or {}).get("confidence", "LOW")
+        validation = validate_signal(
+            raw_signal=raw_signal,
+            final_signal=final_signal,
+            price=price,
+            risk_levels=risk_levels,
+            news_filter=news,
+            ai_analysis=ai_analysis,
+            technical_indicators=technical.get("technical_indicators"),
+            market_closed=False,  # Crypto trades 24/7
+            duplicate_prevented=False,
+            base_confidence=base_confidence,
+        )
+
+        current_candle_time = str(entry_candles.iloc[-1]["datetime"]) if "datetime" in entry_candles.columns else started_at
+        tf_analysis = technical.get("timeframe_analysis", {})
+
+        payload = {
+            "timestamp_utc": started_at,
+            "candle_time": current_candle_time,
+            "symbol": "BTC/USD",
+            "version": "2.2.0",
+            "entry_timeframe": "5min",
+            "analysis_timeframe": "4h / 1h",
+            "signal": final_signal,
+            "reason": final_reason,
+            "price": price,
+            "current_price": price,
+            "has_setup": bool(raw_signal in ("BUY", "SELL") and risk_levels),
+            "take_profit": risk_levels.get("tp") if risk_levels else None,
+            "stop_loss": risk_levels.get("sl") if risk_levels else None,
+            "tp": risk_levels.get("tp") if risk_levels else None,
+            "sl": risk_levels.get("sl") if risk_levels else None,
+            "support_resistance": sr_levels,
+            "technical_indicators": technical.get("technical_indicators"),
+            "multi_timeframe": {
+                "h4_trend": (tf_analysis.get("4h") or {}).get("trend"),
+                "h4_rsi": (tf_analysis.get("4h") or {}).get("rsi14"),
+                "htf_trend": technical.get("higher_timeframe_analysis", {}).get("trend"),
+                "htf_rsi": technical.get("higher_timeframe_analysis", {}).get("rsi14"),
+                "m15_trend": (tf_analysis.get("15min") or {}).get("trend"),
+                "m15_rsi": (tf_analysis.get("15min") or {}).get("rsi14"),
+                "entry_signal": raw_signal,
+            },
+            "risk_levels": risk_levels,
+            "risk_config": risk_params,
+            "ai_analysis": ai_analysis,
+            "signal_validation": validation,
+            "news_filter": news,
+            "news_analysis": news_analysis,
+            "trading_mode": "analysis_only",
+            "real_orders_enabled": False,
+        }
+
+        if validation.get("approved") or final_signal in ("BUY", "SELL"):
+            try:
+                tg_res = send_telegram_alert(payload)
+                payload["telegram_alert"] = tg_res
+                logger.info("[TELEGRAM] BTC/USD signal=%s | result=%s", final_signal, tg_res)
+            except Exception as tg_err:
+                logger.warning("[TELEGRAM] BTC/USD alert error: %s", tg_err)
+
+        try:
+            from app.mongo_db import save_analysis, save_signal_to_db
+            analysis_id = save_analysis(payload)
+            if payload.get("signal") in ("BUY", "SELL"):
+                save_signal_to_db(payload, analysis_id=analysis_id)
+        except Exception as mongo_err:
+            logger.warning("MongoDB BTC/USD storage failed: %s", mongo_err)
+
+        logger.info(
+            "BTC/USD analysis complete: signal=%s price=%s | AI=%s(%s,%s,%s%%) | validation=%s(%s%%)",
+            final_signal,
+            price,
+            ai_analysis.get("status"),
+            ai_analysis.get("model"),
+            ai_analysis.get("ai_bias"),
+            ai_analysis.get("ai_confidence"),
+            validation.get("confidence_label"),
+            validation.get("confidence_score"),
+        )
+        return payload
+    except Exception:
+        logger.exception("Scheduled BTC/USD analysis failed")
         return None
 

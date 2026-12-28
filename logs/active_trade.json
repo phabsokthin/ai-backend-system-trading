@@ -1,0 +1,16 @@
+{
+  "id": "trade_20261228_071046",
+  "direction": "SELL",
+  "entry_price": 3604.554,
+  "stop_loss": 3614.154,
+  "take_profit": 3585.354,
+  "sl": 3614.154,
+  "tp": 3585.354,
+  "tp1": 3594.954,
+  "tp2": 3585.354,
+  "tp3": 3580.554,
+  "timeframe": "5min",
+  "entry_time": "2026-12-28T07:10:46.335357+00:00",
+  "status": "OPEN",
+  "entry_reason": "Macro aligned BEARISH: 4H (BEARISH) + 1H (BEARISH); 15min confirmation: BEARISH (RSI 44.5); Entry (5min) EMA9 (3606.05) < EMA21 (3606.16) <= EMA50 (3606.69), RSI 46.76"
+}
